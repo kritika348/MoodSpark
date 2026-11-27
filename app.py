@@ -16,7 +16,7 @@ app = Flask(__name__)
 
 # OLLAMA_URL = "https://ollama.com/api/chat"
 MODEL = "gpt-oss:120b"
-OLLAMA_API_KEY = os.environ.get("Gemini_API_KEY")
+GEMINI_API_KEY = os.environ.get("Gemini_API_KEY")
 
 previous_challenges = []
 history_lock = threading.Lock()

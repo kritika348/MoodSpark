@@ -1,4 +1,3 @@
-
 from flask import Flask, render_template, request, jsonify
 import requests
 import csv
@@ -14,16 +13,22 @@ app = Flask(__name__)
 # CONFIGURATION
 # =========================================================
 
-# OLLAMA_URL = "https://ollama.com/api/chat"
-MODEL = "gpt-oss:120b"
-GEMINI_API_KEY = os.environ.get("Gemini_API_KEY")
+# Add this environment variable in Render:
+# GEMINI_API_KEY = your actual Gemini API key
+GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY")
+
+# You can change the model if needed.
+GEMINI_MODEL = "gemini-2.5-flash"
+GEMINI_URL = (
+    f"https://generativelanguage.googleapis.com/v1beta/models/"
+    f"{GEMINI_MODEL}:generateContent"
+)
 
 previous_challenges = []
 history_lock = threading.Lock()
 feedback_lock = threading.Lock()
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-
 FEEDBACK_FILE = os.path.join(BASE_DIR, "feedback.csv")
 
 MOODS = {
@@ -60,60 +65,79 @@ FEEDBACK_FEELINGS = {
 
 
 # =========================================================
-# OLLAMA API
+# GEMINI API
 # =========================================================
 
-def ask_ollama(prompt):
-    if not OLLAMA_API_KEY:
+def ask_gemini(prompt):
+    """Send a prompt to Gemini and return its text response."""
+
+    if not GEMINI_API_KEY:
         raise RuntimeError(
-            "OLLAMA_API_KEY is missing. Add it to Render environment variables."
+            "GEMINI_API_KEY is missing. Add it in Render Environment Variables."
         )
 
     headers = {
-        "Authorization": f"Bearer {OLLAMA_API_KEY}",
         "Content-Type": "application/json"
     }
 
     payload = {
-        "model": MODEL,
-        "messages": [
-            {"role": "user", "content": prompt}
+        "contents": [
+            {
+                "role": "user",
+                "parts": [{"text": prompt}]
+            }
         ],
-        "stream": False,
-        "options": {"temperature": 0.9}
+        "generationConfig": {
+            "temperature": 0.9,
+            "responseMimeType": "application/json"
+        }
     }
 
     response = requests.post(
-        OLLAMA_URL,
+        GEMINI_URL,
         headers=headers,
+        params={"key": GEMINI_API_KEY},
         json=payload,
-        timeout=120
+        timeout=90
     )
 
     response.raise_for_status()
+    data = response.json()
 
-    content = response.json().get("message", {}).get("content", "")
+    try:
+        content = data["candidates"][0]["content"]["parts"][0]["text"]
+    except (KeyError, IndexError, TypeError):
+        raise RuntimeError(
+            f"Gemini returned an unexpected response: {data}"
+        )
 
     if not isinstance(content, str) or not content.strip():
-        raise RuntimeError("The AI returned an empty response.")
+        raise RuntimeError("Gemini returned an empty response.")
 
     return content.strip()
 
 
 def extract_json(text):
+    """Convert Gemini's JSON text into a Python dictionary."""
+
     cleaned = text.strip()
     cleaned = re.sub(r"^```(?:json)?\s*", "", cleaned, flags=re.I)
     cleaned = re.sub(r"\s*```$", "", cleaned)
 
     try:
-        return json.loads(cleaned)
+        result = json.loads(cleaned)
     except json.JSONDecodeError:
         match = re.search(r"\{.*\}", cleaned, flags=re.S)
 
         if not match:
             raise ValueError("The AI did not return valid JSON.")
 
-        return json.loads(match.group(0))
+        result = json.loads(match.group(0))
+
+    if not isinstance(result, dict):
+        raise ValueError("The AI response must be a JSON object.")
+
+    return result
 
 
 # =========================================================
@@ -207,7 +231,7 @@ and hint. For other modes, keep quiz fields empty.
 Do not include Markdown outside the JSON.
 """
 
-        result = extract_json(ask_ollama(prompt))
+        result = extract_json(ask_gemini(prompt))
 
         title = str(result.get("title", "Your Tiny Challenge")).strip()[:150]
         challenge_text = str(result.get("challenge_text", "")).strip()[:2000]
@@ -249,7 +273,9 @@ Do not include Markdown outside the JSON.
                 raise ValueError("The AI returned incomplete quiz data.")
 
         with history_lock:
-            previous_challenges.append(f"{mode}: {title} - {challenge_text}")
+            previous_challenges.append(
+                f"{mode}: {title} - {challenge_text}"
+            )
 
             if len(previous_challenges) > 30:
                 previous_challenges.pop(0)
@@ -266,11 +292,18 @@ Do not include Markdown outside the JSON.
         })
 
     except requests.RequestException:
-        app.logger.exception("Ollama API request failed")
+        app.logger.exception("Gemini API request failed")
         return jsonify({
             "success": False,
             "error": "The AI is having trouble connecting. Please try again."
         }), 502
+
+    except RuntimeError as error:
+        app.logger.error("Gemini configuration/API error: %s", error)
+        return jsonify({
+            "success": False,
+            "error": str(error)
+        }), 503
 
     except Exception:
         app.logger.exception("Challenge generation failed")
@@ -348,7 +381,7 @@ Return ONLY valid JSON:
 }}
 """
 
-        result = extract_json(ask_ollama(prompt))
+        result = extract_json(ask_gemini(prompt))
 
         try:
             score = int(result.get("score", 0))
@@ -373,11 +406,18 @@ Return ONLY valid JSON:
         })
 
     except requests.RequestException:
-        app.logger.exception("Ollama evaluation request failed")
+        app.logger.exception("Gemini evaluation request failed")
         return jsonify({
             "success": False,
             "error": "Could not evaluate your submission right now."
         }), 502
+
+    except RuntimeError as error:
+        app.logger.error("Gemini configuration/API error: %s", error)
+        return jsonify({
+            "success": False,
+            "error": str(error)
+        }), 503
 
     except Exception:
         app.logger.exception("Challenge evaluation failed")
@@ -388,7 +428,7 @@ Return ONLY valid JSON:
 
 
 # =========================================================
-# USER FEEDBACK SESSION
+# USER FEEDBACK
 # =========================================================
 
 @app.route("/feedback", methods=["POST"])
@@ -446,9 +486,7 @@ def save_feedback():
             "error": "Feedback must be under 1000 characters."
         }), 400
 
-    timestamp = datetime.now().astimezone().isoformat(
-        timespec="seconds"
-    )
+    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
 
     try:
         with feedback_lock:
@@ -496,14 +534,15 @@ def save_feedback():
 
 
 # =========================================================
-# ROUTE CHECK — useful for testing deployment
+# HEALTH CHECK
 # =========================================================
 
 @app.route("/health")
 def health():
     return jsonify({
         "status": "ok",
-        "model": MODEL,
+        "model": GEMINI_MODEL,
+        "gemini_api_key_configured": bool(GEMINI_API_KEY),
         "message": "MoodSpark AI is running!"
     })
 
@@ -528,4 +567,3 @@ if __name__ == "__main__":
         port=port,
         debug=False
     )
-
